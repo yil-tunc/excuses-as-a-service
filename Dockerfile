@@ -29,4 +29,5 @@ EXPOSE 3000
 CMD ["node", "dist/main"]
 
 # À remplacer par VOTRE dépôt avant le premier push : ce lien donne ensuite à la CI le droit de pousser dans le paquet
+
 LABEL org.opencontainers.image.source="https://github.com/yil-tunc/excuses-as-a-service"
