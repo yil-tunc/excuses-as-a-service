@@ -1,0 +1,158 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (lint, build, unit, e2e)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: excuses
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/excuses
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Setup Node 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - name: Installer les dépendances
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Build
+        run: npm run build
+      - name: Tests unitaires
+        run: npm test
+      - name: Tests e2e
+        run: npm run test:e2e
+
+  security:
+    name: Sécurité (scan des secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Scan for secrets (gitleaks)
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:v8.24.3 dir /repo
+
+  image:
+    name: Image (build, scan, smoke test, push) - main seulement
+    needs: [test, security]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: excuses:ci
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+      - name: Scan image for vulnerabilities (Trivy)
+        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.2 image --severity HIGH,CRITICAL --exit-code 1 excuses:ci
+      - name: Smoke test — run image and hit /excuses/random
+        run: |
+          docker network create smoke
+          docker run -d --name pg --network smoke \
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=excuses \
+            postgres:16-alpine
+          for i in $(seq 1 30); do
+            docker exec pg pg_isready -U postgres -q && break
+            echo "attente postgres ($i/30)"
+            sleep 1
+          done
+          docker run -d --name app --network smoke -p 3000:3000 \
+            -e DATABASE_URL=postgres://postgres:postgres@pg:5432/excuses \
+            excuses:ci
+          for i in $(seq 1 30); do
+            curl -fsS localhost:3000/health >/dev/null 2>&1 && break
+            echo "attente application ($i/30)"
+            sleep 1
+          done
+          curl -fsS localhost:3000/excuses/random
+          echo "smoke test OK"
+      - name: Push image
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/excuses-as-a-service"
+          TAG="sha-${GITHUB_SHA:0:7}"
+          docker tag excuses:ci "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:${TAG}"
+
+  deploy:
+    name: Déploiement Render - main seulement
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Render deploy
+        run: |
+          curl -fsS -X POST "${{ secrets.RENDER_DEPLOY_HOOK }}&imgURL=ghcr.io%2F${GITHUB_REPOSITORY_OWNER,,}%2Fexcuses-as-a-service%3Asha-${GITHUB_SHA:0:7}"
+      - name: Wait for the new version
+        run: |
+          for i in $(seq 1 18); do
+            BODY="$(curl -fsS "${{ vars.APP_URL }}/version" 2>/dev/null || true)"
+            echo "essai $i : $BODY"
+            echo "$BODY" | grep -q "${GITHUB_SHA:0:7}" && exit 0
+            sleep 10
+          done
+          echo "La nouvelle version n'est pas en ligne après 3 min" >&2
+          exit 1
+
+  notify-ok:
+    name: Notification Discord - succès
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Discord — deployed
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          curl -fsS -X POST "${{ secrets.DISCORD_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"content\":\"✅ excuses-as-a-service déployé : ${APP_URL} (sha ${GITHUB_SHA:0:7})\"}"
+
+  notify-ko:
+    name: Notification Discord - échec (si un job casse)
+    needs: [test, security, image, deploy]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify Discord — failed
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          curl -fsS -X POST "${{ secrets.DISCORD_WEBHOOK_URL }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"content\":\"❌ Pipeline en échec (sha ${GITHUB_SHA:0:7}) : ${RUN_URL}\"}"
